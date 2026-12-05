@@ -1,19 +1,17 @@
 'use strict';
 /**
- * Capa de datos: SQLite con node:sqlite (sin dependencias externas).
- * - Inicializa el esquema automáticamente en la primera ejecución.
- * - Carga secciones y fuentes desde config/sources.json.
- * - Inserta noticias de DEMOSTRACIÓN claramente identificadas (is_demo = 1).
+ * Capa de datos: libSQL / Turso (@libsql/client), compatible con:
+ * - Turso en la nube (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN)
+ * - Archivo SQLite local (file:data/ayamonte.db cuando no hay TURSO_DATABASE_URL)
  *
- * Uso:  const { init, ... } = require('./database');
+ * Todas las operaciones de consulta son asíncronas.
  */
 const path = require('path');
 const fs = require('fs');
-const { DatabaseSync } = require('node:sqlite');
+const { createClient } = require('@libsql/client');
 const {
   slugify,
   fingerprint,
-  normalizeText,
   textSimilarity,
   canonicalUrl
 } = require('./utils');
@@ -24,11 +22,32 @@ if (typeof process.loadEnvFile === 'function' && fs.existsSync(path.join(ROOT, '
 }
 const CONFIG_PATH = path.join(ROOT, 'config', 'sources.json');
 
-let db = null;
+let client = null;
+let initPromise = null;
 
 function dbPath() {
   const p = process.env.DB_PATH || path.join('data', 'ayamonte.db');
   return path.isAbsolute(p) ? p : path.join(ROOT, p);
+}
+
+function getClient() {
+  if (client) return client;
+  const tursoUrl = (process.env.TURSO_DATABASE_URL || '').trim();
+  const tursoToken = (process.env.TURSO_AUTH_TOKEN || '').trim();
+
+  if (tursoUrl) {
+    client = createClient({
+      url: tursoUrl,
+      authToken: tursoToken || undefined
+    });
+  } else {
+    const file = dbPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    client = createClient({
+      url: `file:${file.replace(/\\/g, '/')}`
+    });
+  }
+  return client;
 }
 
 function loadConfigFile() {
@@ -41,178 +60,201 @@ function loadConfigFile() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Helpers libSQL                                                      */
+/* ------------------------------------------------------------------ */
+
+function plainRow(row) {
+  if (!row) return null;
+  const out = {};
+  for (const k of Object.keys(row)) {
+    const v = row[k];
+    out[k] = typeof v === 'bigint' ? Number(v) : v;
+  }
+  return out;
+}
+
+async function queryOne(sql, args = []) {
+  const c = await init();
+  const res = await c.execute({ sql, args });
+  return res.rows.length ? plainRow(res.rows[0]) : null;
+}
+
+async function queryAll(sql, args = []) {
+  const c = await init();
+  const res = await c.execute({ sql, args });
+  return res.rows.map(plainRow);
+}
+
+async function execSql(sql, args = []) {
+  const c = await init();
+  return c.execute({ sql, args });
+}
+
+/* ------------------------------------------------------------------ */
 /* Esquema                                                            */
 /* ------------------------------------------------------------------ */
 
-const SCHEMA = `
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS categories (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  slug        TEXT NOT NULL UNIQUE,
-  name        TEXT NOT NULL,
-  position    INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS sources (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  name         TEXT NOT NULL,
-  url          TEXT NOT NULL UNIQUE,
-  type         TEXT NOT NULL DEFAULT 'rss',
-  kind         TEXT NOT NULL DEFAULT 'provincial',
-  enabled      INTEGER NOT NULL DEFAULT 1,
-  added_at     TEXT NOT NULL DEFAULT (datetime('now')),
-  last_run_at  TEXT,
-  last_status  TEXT,
-  last_error   TEXT
-);
-
-CREATE TABLE IF NOT EXISTS news (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  slug           TEXT NOT NULL UNIQUE,
-  title          TEXT NOT NULL,
-  alt_title      TEXT,
-  summary        TEXT NOT NULL DEFAULT '',
-  body_excerpt   TEXT NOT NULL DEFAULT '',
-  content        TEXT,
-  url            TEXT NOT NULL,
-  canonical      TEXT NOT NULL DEFAULT '',
-  image_url      TEXT,
-  image_source   TEXT,
-  source_name    TEXT NOT NULL DEFAULT '',
-  source_id      INTEGER REFERENCES sources(id) ON DELETE SET NULL,
-  published_at   TEXT,
-  fetched_at     TEXT NOT NULL DEFAULT (datetime('now')),
-  primary_section TEXT NOT NULL DEFAULT 'sociedad',
-  sections       TEXT NOT NULL DEFAULT '[]',
-  tags           TEXT NOT NULL DEFAULT '[]',
-  status         TEXT NOT NULL DEFAULT 'pending',
-  featured       INTEGER NOT NULL DEFAULT 0,
-  is_demo        INTEGER NOT NULL DEFAULT 0,
-  ai_processed   INTEGER NOT NULL DEFAULT 0,
-  ai_provider    TEXT,
-  fingerprint    TEXT NOT NULL,
-  views          INTEGER NOT NULL DEFAULT 0,
-  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_news_canonical ON news(canonical) WHERE canonical != '';
-CREATE INDEX IF NOT EXISTS idx_news_status ON news(status);
-CREATE INDEX IF NOT EXISTS idx_news_section ON news(primary_section);
-CREATE INDEX IF NOT EXISTS idx_news_published ON news(published_at);
-CREATE INDEX IF NOT EXISTS idx_news_fingerprint ON news(fingerprint);
-
-CREATE TABLE IF NOT EXISTS search_history (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  started_at   TEXT NOT NULL DEFAULT (datetime('now')),
-  finished_at  TEXT,
-  trigger_type TEXT NOT NULL DEFAULT 'manual',
-  query        TEXT,
-  provider     TEXT,
-  sources_total INTEGER DEFAULT 0,
-  items_found  INTEGER DEFAULT 0,
-  new_added    INTEGER DEFAULT 0,
-  duplicates   INTEGER DEFAULT 0,
-  rejected     INTEGER DEFAULT 0,
-  status       TEXT NOT NULL DEFAULT 'running',
-  message      TEXT
-);
-
-CREATE TABLE IF NOT EXISTS errors_log (
-  id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts        TEXT NOT NULL DEFAULT (datetime('now')),
-  module    TEXT NOT NULL,
-  level     TEXT NOT NULL DEFAULT 'error',
-  message   TEXT NOT NULL,
-  detail    TEXT
-);
-
-CREATE TABLE IF NOT EXISTS config (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  token      TEXT PRIMARY KEY,
-  username   TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  expires_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS agenda (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  title       TEXT NOT NULL,
-  description TEXT,
-  event_date  TEXT NOT NULL,
-  event_time  TEXT,
-  location    TEXT,
-  section     TEXT,
-  url         TEXT,
-  is_demo     INTEGER NOT NULL DEFAULT 1,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS recipes (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  title         TEXT NOT NULL,
-  origin        TEXT,
-  ingredients   TEXT,
-  steps         TEXT,
-  source_name   TEXT,
-  source_url    TEXT,
-  image_url     TEXT,
-  status        TEXT NOT NULL DEFAULT 'approved',
-  is_demo       INTEGER NOT NULL DEFAULT 0,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS comments (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  news_slug   TEXT NOT NULL,
-  author      TEXT NOT NULL,
-  content     TEXT NOT NULL,
-  status      TEXT NOT NULL DEFAULT 'pending',
-  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
-);
-`;
-
-// Migración: añadir columna status si no existe
-try { getDb().exec("ALTER TABLE recipes ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"); } catch (e) {}
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS sources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    url          TEXT NOT NULL UNIQUE,
+    type         TEXT NOT NULL DEFAULT 'rss',
+    kind         TEXT NOT NULL DEFAULT 'provincial',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    added_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    last_run_at  TEXT,
+    last_status  TEXT,
+    last_error   TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS news (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug           TEXT NOT NULL UNIQUE,
+    title          TEXT NOT NULL,
+    alt_title      TEXT,
+    summary        TEXT NOT NULL DEFAULT '',
+    body_excerpt   TEXT NOT NULL DEFAULT '',
+    content        TEXT,
+    url            TEXT NOT NULL,
+    canonical      TEXT NOT NULL DEFAULT '',
+    image_url      TEXT,
+    image_source   TEXT,
+    source_name    TEXT NOT NULL DEFAULT '',
+    source_id      INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    published_at   TEXT,
+    fetched_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    primary_section TEXT NOT NULL DEFAULT 'ayamonte',
+    sections       TEXT NOT NULL DEFAULT '[]',
+    tags           TEXT NOT NULL DEFAULT '[]',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    featured       INTEGER NOT NULL DEFAULT 0,
+    is_demo        INTEGER NOT NULL DEFAULT 0,
+    ai_processed   INTEGER NOT NULL DEFAULT 0,
+    ai_provider    TEXT,
+    fingerprint    TEXT NOT NULL,
+    views          INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_news_canonical ON news(canonical) WHERE canonical != ''`,
+  `CREATE INDEX IF NOT EXISTS idx_news_status ON news(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_news_section ON news(primary_section)`,
+  `CREATE INDEX IF NOT EXISTS idx_news_published ON news(published_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_news_fingerprint ON news(fingerprint)`,
+  `CREATE TABLE IF NOT EXISTS search_history (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at  TEXT,
+    trigger_type TEXT NOT NULL DEFAULT 'manual',
+    query        TEXT,
+    provider     TEXT,
+    sources_total INTEGER DEFAULT 0,
+    items_found  INTEGER DEFAULT 0,
+    new_added    INTEGER DEFAULT 0,
+    duplicates   INTEGER DEFAULT 0,
+    rejected     INTEGER DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'running',
+    message      TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS errors_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT NOT NULL DEFAULT (datetime('now')),
+    module    TEXT NOT NULL,
+    level     TEXT NOT NULL DEFAULT 'error',
+    message   TEXT NOT NULL,
+    detail    TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token      TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS agenda (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL,
+    description TEXT,
+    event_date  TEXT NOT NULL,
+    event_time  TEXT,
+    location    TEXT,
+    section     TEXT,
+    url         TEXT,
+    is_demo     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS recipes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    origin        TEXT,
+    ingredients   TEXT,
+    steps         TEXT,
+    source_name   TEXT,
+    source_url    TEXT,
+    image_url     TEXT,
+    status        TEXT NOT NULL DEFAULT 'approved',
+    is_demo       INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    news_slug   TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  )`
+];
 
 /* ------------------------------------------------------------------ */
 /* Inicialización                                                      */
 /* ------------------------------------------------------------------ */
 
-function init() {
-  if (db) return db;
-  const file = dbPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  db = new DatabaseSync(file);
-  db.exec(SCHEMA);
-  try { db.exec("ALTER TABLE news ADD COLUMN content TEXT"); } catch (e) {}
-  seedConfig();
-  seedCategories();
-  seedSources();
-  seedAgenda();
-  return db;
+async function init() {
+  const c = getClient();
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    const check = await c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='categories'");
+    if (!check.rows.length) {
+      await c.batch(SCHEMA_STATEMENTS, 'write');
+      await seedConfig(c);
+      await seedCategories(c);
+      await seedSources(c);
+    }
+    return c;
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+
+  return initPromise;
 }
 
 function getDb() {
-  return db || init();
+  return getClient();
 }
 
-function close() {
-  if (!db) return;
+async function close() {
+  if (!client) return;
   try {
-    db.close();
+    client.close();
   } finally {
-    db = null;
+    client = null;
+    initPromise = null;
   }
 }
 
-function seedConfig() {
+async function seedConfig(c) {
   const cfg = loadConfigFile();
   const defaults = {
     publication_mode: process.env.PUBLICATION_MODE === 'auto' ? 'auto' : 'manual',
@@ -223,45 +265,51 @@ function seedConfig() {
     search_queries: (cfg.searchQueries || []).join(', '),
     demo_mode: cfg.demoMode === false ? '0' : '1',
     last_collect_at: '',
-    site_name: 'AYAMONTE AL DÍA'
+    site_name: process.env.SITE_NAME || 'Ayamonte.org'
   };
-  const stmt = getDb().prepare('INSERT OR IGNORE INTO config(key, value) VALUES (?, ?)');
-  for (const [k, v] of Object.entries(defaults)) stmt.run(k, String(v));
+  const stmts = Object.entries(defaults).map(([k, v]) => ({
+    sql: 'INSERT OR IGNORE INTO config(key, value) VALUES (?, ?)',
+    args: [k, String(v)]
+  }));
+  if (stmts.length) await c.batch(stmts, 'write');
 }
 
-function seedCategories() {
+async function seedCategories(c) {
   const cfg = loadConfigFile();
-  const stmt = getDb().prepare('INSERT OR IGNORE INTO categories(slug, name, position) VALUES (?, ?, ?)');
-  cfg.sections.forEach((s, i) => stmt.run(s.slug, s.name, i));
+  const stmts = (cfg.sections || []).map((s, i) => ({
+    sql: 'INSERT OR IGNORE INTO categories(slug, name, position) VALUES (?, ?, ?)',
+    args: [s.slug, s.name, i]
+  }));
+  if (stmts.length) await c.batch(stmts, 'write');
 }
 
-function seedSources() {
+async function seedSources(c) {
   const cfg = loadConfigFile();
-  const stmt = getDb().prepare(
-    'INSERT OR IGNORE INTO sources(name, url, type, kind, enabled) VALUES (?, ?, ?, ?, ?)'
-  );
-  for (const s of cfg.sources || []) {
-    stmt.run(s.name, s.url, s.type || 'rss', s.kind || 'provincial', s.enabled ? 1 : 0);
-  }
+  const stmts = (cfg.sources || []).map((s) => ({
+    sql: 'INSERT OR IGNORE INTO sources(name, url, type, kind, enabled) VALUES (?, ?, ?, ?, ?)',
+    args: [s.name, s.url, s.type || 'rss', s.kind || 'provincial', s.enabled ? 1 : 0]
+  }));
+  if (stmts.length) await c.batch(stmts, 'write');
 }
 
 /* ------------------------------------------------------------------ */
 /* Configuración                                                       */
 /* ------------------------------------------------------------------ */
 
-function getConfig(key, fallback = null) {
-  const row = getDb().prepare('SELECT value FROM config WHERE key = ?').get(key);
+async function getConfig(key, fallback = null) {
+  const row = await queryOne('SELECT value FROM config WHERE key = ?', [key]);
   return row ? row.value : fallback;
 }
 
-function setConfig(key, value) {
-  getDb()
-    .prepare('INSERT INTO config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, String(value));
+async function setConfig(key, value) {
+  await execSql(
+    'INSERT INTO config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    [key, String(value)]
+  );
 }
 
-function getAllConfig() {
-  const rows = getDb().prepare('SELECT key, value FROM config').all();
+async function getAllConfig() {
+  const rows = await queryAll('SELECT key, value FROM config');
   const out = {};
   for (const r of rows) out[r.key] = r.value;
   return out;
@@ -271,21 +319,22 @@ function getAllConfig() {
 /* Categorías y fuentes                                                */
 /* ------------------------------------------------------------------ */
 
-function getCategories() {
-  return getDb().prepare('SELECT * FROM categories ORDER BY position').all();
+async function getCategories() {
+  return queryAll('SELECT * FROM categories ORDER BY position');
 }
 
-function getSources() {
-  return getDb().prepare('SELECT * FROM sources ORDER BY name').all();
+async function getSources() {
+  return queryAll('SELECT * FROM sources ORDER BY name');
 }
 
-function addSource({ name, url, type = 'rss', kind = 'provincial', enabled = 1 }) {
-  getDb()
-    .prepare('INSERT INTO sources(name, url, type, kind, enabled) VALUES (?, ?, ?, ?, ?)')
-    .run(name, url, type, kind, enabled ? 1 : 0);
+async function addSource({ name, url, type = 'rss', kind = 'provincial', enabled = 1 }) {
+  await execSql(
+    'INSERT INTO sources(name, url, type, kind, enabled) VALUES (?, ?, ?, ?, ?)',
+    [name, url, type, kind, enabled ? 1 : 0]
+  );
 }
 
-function updateSource(id, fields) {
+async function updateSource(id, fields) {
   const allowed = ['name', 'url', 'type', 'kind', 'enabled'];
   const sets = [];
   const vals = [];
@@ -297,34 +346,23 @@ function updateSource(id, fields) {
   }
   if (!sets.length) return;
   vals.push(id);
-  getDb().prepare(`UPDATE sources SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  await execSql(`UPDATE sources SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
 
-function deleteSource(id) {
-  getDb().prepare('DELETE FROM sources WHERE id = ?').run(id);
+async function deleteSource(id) {
+  await execSql('DELETE FROM sources WHERE id = ?', [id]);
 }
 
-function markSourceResult(id, status, error) {
-  getDb()
-    .prepare('UPDATE sources SET last_run_at = datetime(\'now\'), last_status = ?, last_error = ? WHERE id = ?')
-    .run(status, error || null, id);
+async function markSourceResult(id, status, error) {
+  await execSql(
+    "UPDATE sources SET last_run_at = datetime('now'), last_status = ?, last_error = ? WHERE id = ?",
+    [status, error || null, id]
+  );
 }
 
 /* ------------------------------------------------------------------ */
 /* Noticias                                                            */
 /* ------------------------------------------------------------------ */
-
-function rowToNews(row) {
-  if (!row) return null;
-  return {
-    ...row,
-    sections: safeJson(row.sections, []),
-    tags: safeJson(row.tags, []),
-    featured: !!row.featured,
-    is_demo: !!row.is_demo,
-    ai_processed: !!row.ai_processed
-  };
-}
 
 function safeJson(str, fallback) {
   try {
@@ -335,50 +373,56 @@ function safeJson(str, fallback) {
   }
 }
 
-/**
- * Inserta una noticia si no existe duplicado.
- * Duplicado = misma URL canónica, misma huella o titular muy similar reciente.
- * @returns {{inserted:boolean, reason?:string, id?:number}}
- */
-function insertNews(item) {
-  const d = getDb();
+function rowToNews(row) {
+  if (!row) return null;
+  const r = plainRow(row);
+  return {
+    ...r,
+    sections: Array.isArray(r.sections) ? r.sections : safeJson(r.sections, []),
+    tags: Array.isArray(r.tags) ? r.tags : safeJson(r.tags, []),
+    featured: !!r.featured,
+    is_demo: !!r.is_demo,
+    ai_processed: !!r.ai_processed
+  };
+}
+
+async function insertNews(item) {
   const canonical = canonicalUrl(item.url);
   const fp = item.fingerprint || fingerprint(item);
 
   if (canonical) {
-    const byUrl = d.prepare('SELECT id FROM news WHERE canonical = ?').get(canonical);
+    const byUrl = await queryOne('SELECT id FROM news WHERE canonical = ?', [canonical]);
     if (byUrl) return { inserted: false, reason: 'url', id: byUrl.id };
   }
 
-  const byFp = d.prepare('SELECT id FROM news WHERE fingerprint = ?').get(fp);
+  const byFp = await queryOne('SELECT id FROM news WHERE fingerprint = ?', [fp]);
   if (byFp) return { inserted: false, reason: 'fingerprint', id: byFp.id };
 
-  // Duplicado semántico: mismo titular (sin fuente) publicado en los últimos 15 días
-  const recent = d
-    .prepare("SELECT id, title FROM news WHERE created_at >= datetime('now', '-15 days') LIMIT 400")
-    .all();
+  const recent = await queryAll(
+    "SELECT id, title FROM news WHERE created_at >= datetime('now', '-15 days') LIMIT 400"
+  );
   for (const r of recent) {
     if (textSimilarity(r.title, item.title) > 0.72) {
       return { inserted: false, reason: 'similar-title', id: r.id };
     }
   }
 
-  const sections = Array.isArray(item.sections) && item.sections.length ? item.sections : ['sociedad'];
+  const sections = Array.isArray(item.sections) && item.sections.length ? item.sections : ['ayamonte'];
   const primary = item.primary_section || sections[0];
   const slugBase = slugify(item.alt_title || item.title);
   let slug = slugBase;
   let n = 2;
-  while (d.prepare('SELECT 1 FROM news WHERE slug = ?').get(slug)) slug = `${slugBase}-${n++}`;
+  while (await queryOne('SELECT 1 AS ok FROM news WHERE slug = ?', [slug])) {
+    slug = `${slugBase}-${n++}`;
+  }
 
-  const res = d
-    .prepare(
-      `INSERT INTO news
-        (slug, title, alt_title, summary, body_excerpt, url, canonical, image_url, image_source,
-         source_name, source_id, published_at, primary_section, sections, tags, status, featured,
-         is_demo, ai_processed, ai_provider, fingerprint)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-    )
-    .run(
+  const res = await execSql(
+    `INSERT INTO news
+      (slug, title, alt_title, summary, body_excerpt, url, canonical, image_url, image_source,
+       source_name, source_id, published_at, primary_section, sections, tags, status, featured,
+       is_demo, ai_processed, ai_provider, fingerprint)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [
       slug,
       item.title,
       item.alt_title || null,
@@ -400,12 +444,12 @@ function insertNews(item) {
       item.ai_processed ? 1 : 0,
       item.ai_provider || null,
       fp
-    );
-  return { inserted: true, id: Number(res.lastInsertRowid) };
+    ]
+  );
+  return { inserted: true, id: Number(res.lastInsertRowid || 0) };
 }
 
-/** Lista noticias con filtros, paginación y orden. */
-function listNews({
+async function listNews({
   status = 'approved',
   section = null,
   q = null,
@@ -417,7 +461,6 @@ function listNews({
   perPage = 12,
   sort = 'published'
 } = {}) {
-  const d = getDb();
   const where = [];
   const params = [];
 
@@ -431,8 +474,7 @@ function listNews({
   }
 
   if (section) {
-    // primary_section o sección secundaria (JSON array)
-    where.push("(primary_section = ? OR sections LIKE ?)");
+    where.push('(primary_section = ? OR sections LIKE ?)');
     params.push(section, `%"${section}"%`);
   }
 
@@ -460,36 +502,36 @@ function listNews({
       ? 'ORDER BY fetched_at DESC, id DESC'
       : sort === 'views'
         ? 'ORDER BY views DESC, id DESC'
-        : "ORDER BY COALESCE(published_at, fetched_at) DESC, id DESC";
+        : 'ORDER BY COALESCE(published_at, fetched_at) DESC, id DESC';
 
-  const total = d.prepare(`SELECT COUNT(*) AS c FROM news ${whereSql}`).get(...params).c;
+  const countRow = await queryOne(`SELECT COUNT(*) AS c FROM news ${whereSql}`, params);
+  const total = Number(countRow ? countRow.c : 0);
   const per = Math.min(Math.max(1, perPage), 60);
   const pages = Math.max(1, Math.ceil(total / per));
   const p = Math.min(Math.max(1, page), pages);
-  const rows = d
-    .prepare(`SELECT * FROM news ${whereSql} ${order} LIMIT ? OFFSET ?`)
-    .all(...params, per, (p - 1) * per);
+  const rows = await queryAll(
+    `SELECT * FROM news ${whereSql} ${order} LIMIT ? OFFSET ?`,
+    [...params, per, (p - 1) * per]
+  );
 
   return { items: rows.map(rowToNews), total, page: p, pages, perPage: per };
 }
 
-function getNewsBySlug(slug, { incrementViews = false } = {}) {
-  const d = getDb();
-  const row = d.prepare('SELECT * FROM news WHERE slug = ?').get(slug);
+async function getNewsBySlug(slug, { incrementViews = false } = {}) {
+  const row = await queryOne('SELECT * FROM news WHERE slug = ?', [slug]);
   if (!row) return null;
   if (incrementViews) {
-    d.prepare('UPDATE news SET views = views + 1 WHERE id = ?').run(row.id);
-    row.views += 1;
+    await execSql('UPDATE news SET views = views + 1 WHERE id = ?', [row.id]);
+    row.views = Number(row.views || 0) + 1;
   }
   return rowToNews(row);
 }
 
-function getNewsById(id) {
-  return rowToNews(getDb().prepare('SELECT * FROM news WHERE id = ?').get(id));
+async function getNewsById(id) {
+  return rowToNews(await queryOne('SELECT * FROM news WHERE id = ?', [id]));
 }
 
-/** Actualiza campos editables de una noticia desde el panel de administración. */
-function updateNews(id, fields) {
+async function updateNews(id, fields) {
   const allowed = [
     'title', 'alt_title', 'summary', 'body_excerpt', 'primary_section',
     'sections', 'tags', 'status', 'featured', 'image_url', 'published_at'
@@ -507,44 +549,41 @@ function updateNews(id, fields) {
   if (!sets.length) return false;
   sets.push("updated_at = datetime('now')");
   vals.push(id);
-  getDb().prepare(`UPDATE news SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  await execSql(`UPDATE news SET ${sets.join(', ')} WHERE id = ?`, vals);
   return true;
 }
 
-function deleteNews(id) {
-  getDb().prepare('DELETE FROM news WHERE id = ?').run(id);
+async function deleteNews(id) {
+  await execSql('DELETE FROM news WHERE id = ?', [id]);
 }
 
-function getPopularNews(limit = 6) {
-  return getDb()
-    .prepare("SELECT * FROM news WHERE status = 'approved' ORDER BY views DESC, published_at DESC LIMIT ?")
-    .all(limit)
-    .map(rowToNews);
+async function getPopularNews(limit = 6) {
+  const rows = await queryAll(
+    "SELECT * FROM news WHERE status = 'approved' ORDER BY views DESC, published_at DESC LIMIT ?",
+    [limit]
+  );
+  return rows.map(rowToNews);
 }
 
-function getLatestNews(limit = 8, excludeSlugs = []) {
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM news WHERE status = 'approved'
-       ORDER BY fetched_at DESC, id DESC LIMIT ?`
-    )
-    .all(limit + excludeSlugs.length);
+async function getLatestNews(limit = 8, excludeSlugs = []) {
+  const rows = await queryAll(
+    "SELECT * FROM news WHERE status = 'approved' ORDER BY fetched_at DESC, id DESC LIMIT ?",
+    [limit + excludeSlugs.length]
+  );
   return rows.map(rowToNews).filter((n) => !excludeSlugs.includes(n.slug)).slice(0, limit);
 }
 
-/** Noticias relacionadas: misma sección o etiquetas compartidas. */
-function getRelatedNews(news, limit = 4) {
+async function getRelatedNews(news, limit = 4) {
   const tags = news.tags || [];
-  const d = getDb();
-  const rows = d
-    .prepare(
+  const rows = (
+    await queryAll(
       `SELECT * FROM news
        WHERE status = 'approved' AND id != ?
          AND (primary_section = ? OR sections LIKE ?)
-       ORDER BY published_at DESC LIMIT 25`
+       ORDER BY published_at DESC LIMIT 25`,
+      [news.id, news.primary_section, `%"${news.primary_section}"%`]
     )
-    .all(news.id, news.primary_section, `%"${news.primary_section}"%`)
-    .map(rowToNews);
+  ).map(rowToNews);
 
   const scored = rows.map((r) => {
     const shared = (r.tags || []).filter((t) => tags.includes(t)).length;
@@ -554,24 +593,66 @@ function getRelatedNews(news, limit = 4) {
   return scored.slice(0, limit).map((x) => x.r);
 }
 
+async function getRecentTitles(days = 30, limit = 500) {
+  const rows = await queryAll(
+    `SELECT title FROM news WHERE created_at >= datetime('now', ?) LIMIT ?`,
+    [`-${days} days`, limit]
+  );
+  return rows.map((r) => r.title);
+}
+
+async function getNewsCounts() {
+  const pub = await queryOne("SELECT COUNT(*) AS c FROM news WHERE status='approved'");
+  const pen = await queryOne("SELECT COUNT(*) AS c FROM news WHERE status='pending'");
+  return {
+    published: Number(pub ? pub.c : 0),
+    pending: Number(pen ? pen.c : 0)
+  };
+}
+
+async function getSectionCounts() {
+  const rows = await queryAll(
+    "SELECT primary_section AS s, COUNT(*) AS c FROM news WHERE status='approved' GROUP BY primary_section"
+  );
+  const counts = {};
+  for (const r of rows) counts[r.s] = Number(r.c || 0);
+  return counts;
+}
+
+async function getSitemapRows(limit = 1000) {
+  return queryAll(
+    "SELECT slug, updated_at, primary_section FROM news WHERE status='approved' ORDER BY published_at DESC LIMIT ?",
+    [limit]
+  );
+}
+
+async function countAllNews() {
+  const row = await queryOne('SELECT COUNT(*) AS c FROM news');
+  return Number(row ? row.c : 0);
+}
+
+async function deleteDemoNews() {
+  const res = await execSql('DELETE FROM news WHERE is_demo = 1');
+  return Number(res.rowsAffected || 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* Historial, errores, agenda                                          */
 /* ------------------------------------------------------------------ */
 
-function startHistory({ triggerType = 'manual', query = null, provider = null }) {
-  const res = getDb()
-    .prepare('INSERT INTO search_history(trigger_type, query, provider) VALUES (?, ?, ?)')
-    .run(triggerType, query, provider);
-  return Number(res.lastInsertRowid);
+async function startHistory({ triggerType = 'manual', query = null, provider = null }) {
+  const res = await execSql(
+    'INSERT INTO search_history(trigger_type, query, provider) VALUES (?, ?, ?)',
+    [triggerType, query, provider]
+  );
+  return Number(res.lastInsertRowid || 0);
 }
 
-function finishHistory(id, data) {
-  getDb()
-    .prepare(
-      `UPDATE search_history SET finished_at = datetime('now'), sources_total = ?, items_found = ?,
-        new_added = ?, duplicates = ?, rejected = ?, status = ?, message = ? WHERE id = ?`
-    )
-    .run(
+async function finishHistory(id, data) {
+  await execSql(
+    `UPDATE search_history SET finished_at = datetime('now'), sources_total = ?, items_found = ?,
+      new_added = ?, duplicates = ?, rejected = ?, status = ?, message = ? WHERE id = ?`,
+    [
       data.sourcesTotal || 0,
       data.itemsFound || 0,
       data.newAdded || 0,
@@ -580,64 +661,70 @@ function finishHistory(id, data) {
       data.status || 'ok',
       data.message || null,
       id
-    );
+    ]
+  );
 }
 
-function listHistory(limit = 30) {
-  return getDb()
-    .prepare('SELECT * FROM search_history ORDER BY id DESC LIMIT ?')
-    .all(limit);
+async function listHistory(limit = 30) {
+  return queryAll('SELECT * FROM search_history ORDER BY id DESC LIMIT ?', [limit]);
 }
 
-function logError(module, message, detail, level = 'error') {
+async function logError(moduleName, message, detail, level = 'error') {
   try {
-    getDb()
-      .prepare('INSERT INTO errors_log(module, level, message, detail) VALUES (?, ?, ?, ?)')
-      .run(module, level, String(message).slice(0, 500), detail ? String(detail).slice(0, 4000) : null);
+    await execSql(
+      'INSERT INTO errors_log(module, level, message, detail) VALUES (?, ?, ?, ?)',
+      [moduleName, level, String(message).slice(0, 500), detail ? String(detail).slice(0, 4000) : null]
+    );
   } catch (e) {
     console.error('[db] error al registrar log:', e.message);
   }
 }
 
-function listErrors(limit = 100) {
-  return getDb().prepare('SELECT * FROM errors_log ORDER BY id DESC LIMIT ?').all(limit);
+async function listErrors(limit = 100) {
+  return queryAll('SELECT * FROM errors_log ORDER BY id DESC LIMIT ?', [limit]);
 }
 
-function getAgenda(limit = 10) {
-  return getDb()
-    .prepare('SELECT * FROM agenda WHERE event_date >= date(\'now\', \'-1 day\') ORDER BY event_date, event_time LIMIT ?')
-    .all(limit);
+async function getAgenda(limit = 10) {
+  return queryAll(
+    "SELECT * FROM agenda WHERE event_date >= date('now', '-1 day') ORDER BY event_date, event_time LIMIT ?",
+    [limit]
+  );
 }
 
-function addAgenda(item) {
-  getDb()
-    .prepare(
-      'INSERT INTO agenda(title, description, event_date, event_time, location, section, url, is_demo) VALUES (?,?,?,?,?,?,?,?)'
-    )
-    .run(item.title, item.description || null, item.event_date, item.event_time || null, item.location || null, item.section || null, item.url || null, item.is_demo ? 1 : 0);
+async function getAllAgenda(limit = 50) {
+  return queryAll('SELECT * FROM agenda ORDER BY event_date LIMIT ?', [limit]);
 }
 
-function deleteAgenda(id) {
-  getDb().prepare('DELETE FROM agenda WHERE id = ?').run(id);
+async function addAgenda(item) {
+  await execSql(
+    'INSERT INTO agenda(title, description, event_date, event_time, location, section, url, is_demo) VALUES (?,?,?,?,?,?,?,?)',
+    [item.title, item.description || null, item.event_date, item.event_time || null, item.location || null, item.section || null, item.url || null, item.is_demo ? 1 : 0]
+  );
+}
+
+async function deleteAgenda(id) {
+  await execSql('DELETE FROM agenda WHERE id = ?', [id]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Recetas gastronómicas                                               */
 /* ------------------------------------------------------------------ */
-function getRecipes(limit = 50, onlyApproved = true) {
-  const sql = onlyApproved
-    ? 'SELECT * FROM recipes WHERE status = ? ORDER BY created_at DESC LIMIT ?'
-    : 'SELECT * FROM recipes ORDER BY created_at DESC LIMIT ?';
-  return onlyApproved
-    ? getDb().prepare(sql).all('approved', limit)
-    : getDb().prepare(sql).all(limit);
+
+async function getRecipes(limit = 50, onlyApproved = true) {
+  if (onlyApproved) {
+    return queryAll('SELECT * FROM recipes WHERE status = ? ORDER BY created_at DESC LIMIT ?', ['approved', limit]);
+  }
+  return queryAll('SELECT * FROM recipes ORDER BY created_at DESC LIMIT ?', [limit]);
 }
-function addRecipe(item) {
-  getDb()
-    .prepare('INSERT INTO recipes(title, origin, ingredients, steps, source_name, source_url, image_url, status, is_demo) VALUES (?,?,?,?,?,?,?,?,?)')
-    .run(item.title, item.origin || null, item.ingredients || null, item.steps || null, item.source_name || null, item.source_url || null, item.image_url || null, item.status || 'approved', item.is_demo ? 1 : 0);
+
+async function addRecipe(item) {
+  await execSql(
+    'INSERT INTO recipes(title, origin, ingredients, steps, source_name, source_url, image_url, status, is_demo) VALUES (?,?,?,?,?,?,?,?,?)',
+    [item.title, item.origin || null, item.ingredients || null, item.steps || null, item.source_name || null, item.source_url || null, item.image_url || null, item.status || 'approved', item.is_demo ? 1 : 0]
+  );
 }
-function updateRecipe(id, fields) {
+
+async function updateRecipe(id, fields) {
   const sets = [];
   const vals = [];
   const allowed = ['title', 'origin', 'ingredients', 'steps', 'source_name', 'source_url', 'image_url', 'status'];
@@ -649,183 +736,97 @@ function updateRecipe(id, fields) {
   }
   if (!sets.length) return;
   vals.push(id);
-  getDb().prepare(`UPDATE recipes SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  await execSql(`UPDATE recipes SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
-function deleteRecipe(id) {
-  getDb().prepare('DELETE FROM recipes WHERE id = ?').run(id);
+
+async function deleteRecipe(id) {
+  await execSql('DELETE FROM recipes WHERE id = ?', [id]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Comentarios                                                         */
 /* ------------------------------------------------------------------ */
-function getComments(slug, onlyApproved = true) {
-  const sql = onlyApproved
-    ? 'SELECT * FROM comments WHERE news_slug = ? AND status = ? ORDER BY created_at DESC'
-    : 'SELECT * FROM comments WHERE news_slug = ? ORDER BY created_at DESC';
-  return onlyApproved
-    ? getDb().prepare(sql).all(slug, 'approved')
-    : getDb().prepare(sql).all(slug);
+
+async function getComments(slug, onlyApproved = true) {
+  if (onlyApproved) {
+    return queryAll('SELECT * FROM comments WHERE news_slug = ? AND status = ? ORDER BY created_at DESC', [slug, 'approved']);
+  }
+  return queryAll('SELECT * FROM comments WHERE news_slug = ? ORDER BY created_at DESC', [slug]);
 }
-function addComment(item) {
-  getDb()
-    .prepare('INSERT INTO comments(news_slug, author, content, status) VALUES (?,?,?,?)')
-    .run(item.news_slug, item.author, item.content, item.status || 'pending');
+
+async function addComment(item) {
+  await execSql(
+    'INSERT INTO comments(news_slug, author, content, status) VALUES (?,?,?,?)',
+    [item.news_slug, item.author, item.content, item.status || 'pending']
+  );
 }
-function updateComment(id, fields) {
+
+async function updateComment(id, fields) {
   const sets = [];
   const vals = [];
-  if (fields.status !== undefined) { sets.push('status = ?'); vals.push(fields.status); }
+  if (fields.status !== undefined) {
+    sets.push('status = ?');
+    vals.push(fields.status);
+  }
   if (!sets.length) return;
   vals.push(id);
-  getDb().prepare(`UPDATE comments SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  await execSql(`UPDATE comments SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
-function deleteComment(id) {
-  getDb().prepare('DELETE FROM comments WHERE id = ?').run(id);
+
+async function deleteComment(id) {
+  await execSql('DELETE FROM comments WHERE id = ?', [id]);
 }
-function getAllComments(limit = 100, status = null) {
-  if (status) return getDb().prepare('SELECT * FROM comments WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, limit);
-  return getDb().prepare('SELECT * FROM comments ORDER BY created_at DESC LIMIT ?').all(limit);
+
+async function getAllComments(limit = 100, status = null) {
+  if (status) {
+    return queryAll('SELECT * FROM comments WHERE status = ? ORDER BY created_at DESC LIMIT ?', [status, limit]);
+  }
+  return queryAll('SELECT * FROM comments ORDER BY created_at DESC LIMIT ?', [limit]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Sesiones                                                            */
 /* ------------------------------------------------------------------ */
 
-function createSession(token, username, hours = 12) {
-  getDb()
-    .prepare('INSERT INTO sessions(token, username, expires_at) VALUES (?, ?, datetime(\'now\', ?))')
-    .run(token, username, `+${hours} hours`);
+async function createSession(token, username, hours = 12) {
+  await execSql(
+    "INSERT INTO sessions(token, username, expires_at) VALUES (?, ?, datetime('now', ?))",
+    [token, username, `+${hours} hours`]
+  );
 }
 
-function getSession(token) {
+async function getSession(token) {
   if (!token) return null;
-  return getDb()
-    .prepare("SELECT * FROM sessions WHERE token = ? AND expires_at > datetime('now')")
-    .get(token);
+  return queryOne(
+    "SELECT * FROM sessions WHERE token = ? AND expires_at > datetime('now')",
+    [token]
+  );
 }
 
-function deleteSession(token) {
-  getDb().prepare('DELETE FROM sessions WHERE token = ?').run(token);
+async function deleteSession(token) {
+  await execSql('DELETE FROM sessions WHERE token = ?', [token]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Semillas de demostración                                            */
 /* ------------------------------------------------------------------ */
 
-function seedDemoNews() {
-  const cfg = loadConfigFile();
-  const sectionsCfg = cfg.sections || [];
-  const byName = (slug) => sectionsCfg.find((s) => s.slug === slug)?.name || slug;
-
-  // Contenido DE DEMOSTRACIÓN: no son noticias reales, sirven para
-  // mostrar el funcionamiento de la interfaz antes de configurar fuentes/IA.
+async function seedDemoNews() {
   const demo = [
     {
       title: '[DEMO] El Ayuntamiento de Ayamonte presenta su plan de mejora de calzadas para el próximo ejercicio',
-      summary:
-        'Noticia de demostración generada para ilustrar el diseño de la portada. En una aplicación real, este espacio lo ocuparía un resumen elaborado por el módulo de IA a partir de la noticia publicada por el medio de origen, con enlace y atribución al original.',
-      section: 'ayuntamiento',
+      summary: 'Noticia de demostración generada para ilustrar el diseño de la portada.',
+      section: 'ayamonte',
       tags: ['ayuntamiento', 'urbanismo', 'demo'],
       hoursAgo: 2,
       source: 'Datos de demostración'
     },
     {
-      title: '[DEMO] La Semana Santa de Ayamonte ultima los preparos de sus cofradías',
-      summary:
-        'Resumen de demostración. El sistema clasificaría automáticamente esta noticia en las secciones Semana Santa y Sociedad, detectaría posibles duplicados en otros medios y generaría un titular alternativo si la longitud lo aconseja.',
-      section: 'semana-santa',
-      tags: ['semana-santa', 'cofradías', 'demo'],
-      hoursAgo: 5,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] El CD Ayamonte se enfrenta al rival del derbi comarcal en la próxima jornada',
-      summary:
-        'Contenido de demostración para la sección de Deportes. Las tarjetas muestran fotografía, sección, titular, resumen, fecha, medio de procedencia y enlace a la noticia original.',
-      section: 'deportes',
-      tags: ['deportes', 'fútbol', 'demo'],
-      hoursAgo: 8,
-      source: 'Datos de demostración'
-    },
-    {
       title: '[DEMO] Isla Cristina y Ayamonte coordinan acciones turísticas para la temporada de primavera',
-      summary:
-        'Noticia de demostración de la sección Comarca, que recoge información de Isla Cristina, Lepe, Villablanca, Cartaya y Villanueva de los Castillejos, entre otros municipios próximos.',
+      summary: 'Noticia de demostración de Noticias comarcales sobre la Costa Occidental de Huelva.',
       section: 'comarca',
       tags: ['comarca', 'turismo', 'demo'],
       hoursAgo: 12,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] La cultura de Ayamonte abre el plazo de inscripción para sus talleres de invierno',
-      summary:
-        'Resumen de demostración. En producción, el módulo de IA redacta un resumen original en español natural a partir del contenido disponible, sin inventar declaraciones ni fechas.',
-      section: 'cultura',
-      tags: ['cultura', 'talleres', 'demo'],
-      hoursAgo: 20,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] Aumentan las consultas por empleo en la comarca de Isla Cristina-Lepe',
-      summary:
-        'Contenido de demostración para Economía y Empleo. La plataforma conserva siempre el enlace a la noticia original y atribuye correctamente su procedencia.',
-      section: 'economia',
-      tags: ['empleo', 'economía', 'demo'],
-      hoursAgo: 26,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] La policía local intensifica la vigilancia en los accesos al casco histórico',
-      summary:
-        'Noticia de demostración de la sección Sucesos. El estado de aprobación permite al administrador revisar cada noticia antes de su publicación.',
-      section: 'sucesos',
-      tags: ['seguridad', 'demo'],
-      hoursAgo: 30,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] El Guadiana recibe más visitas tras la mejora de los itinerarios naturales',
-      summary:
-        'Resumen de demostración de Medio Ambiente. Cuando no existe imagen disponible, el sistema muestra una imagen genérica de la sección.',
-      section: 'medio-ambiente',
-      tags: ['guadiana', 'naturaleza', 'demo'],
-      hoursAgo: 40,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] La oferta hotelera de la costa ayamontana prepara la temporada alta',
-      summary:
-        'Contenido de demostración para Turismo. Los filtros por fecha y sección permiten localizar noticias del archivo histórico.',
-      section: 'turismo',
-      tags: ['turismo', 'costa', 'demo'],
-      hoursAgo: 50,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] El pleno municipal debatió varias mociones en la sesión ordinaria',
-      summary:
-        'Noticia de demostración de la sección Política. El panel de administración permite cambiar la sección, editar titulares y aprobar o rechazar cada noticia.',
-      section: 'politica',
-      tags: ['pleno', 'política', 'demo'],
-      hoursAgo: 60,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] Sociedad civil organiza una jornada de voluntariado en Ayamonte',
-      summary:
-        'Resumen de demostración para la sección Sociedad. El sistema detecta duplicados cuando varios periódicos publican el mismo acontecimiento.',
-      section: 'sociedad',
-      tags: ['voluntariado', 'demo'],
-      hoursAgo: 72,
-      source: 'Datos de demostración'
-    },
-    {
-      title: '[DEMO] El Carnaval de Ayamonte presenta el cartel de la próxima edición',
-      summary:
-        'Contenido de demostración de la sección Carnaval, una de las citas festivas más esperadas del calendario local.',
-      section: 'carnaval',
-      tags: ['carnaval', 'fiestas', 'demo'],
-      hoursAgo: 84,
       source: 'Datos de demostración'
     }
   ];
@@ -833,21 +834,18 @@ function seedDemoNews() {
   let added = 0;
   for (const d of demo) {
     const published = new Date(Date.now() - d.hoursAgo * 3600 * 1000).toISOString();
-    const sections = [d.section];
-    if (d.section === 'semana-santa') sections.push('cultura');
-    if (d.section === 'comarca') sections.push('turismo');
-    const res = insertNews({
+    const res = await insertNews({
       title: d.title,
       alt_title: null,
       summary: d.summary,
       body_excerpt: d.summary,
-      url: `https://demo.ayamontealdia.local/${slugify(d.title)}`,
+      url: `https://demo.ayamonte.org/${slugify(d.title)}`,
       image_url: `/assets/images/placeholder-${d.section}.svg`,
       image_source: 'Imagen genérica de demostración',
       source_name: d.source,
       published_at: published,
       primary_section: d.section,
-      sections,
+      sections: [d.section],
       tags: d.tags,
       status: 'approved',
       featured: d.hoursAgo === 2 ? 1 : 0,
@@ -860,56 +858,16 @@ function seedDemoNews() {
   return added;
 }
 
-function seedAgenda() {
-  // No se insertan eventos demo automáticamente.
-  return;
-  const c = getDb().prepare('SELECT COUNT(*) AS c FROM agenda').get().c;
-  if (c > 0) return;
-  const day = (offset) => {
-    const d = new Date(Date.now() + offset * 86400000);
-    return d.toISOString().slice(0, 10);
-  };
-  const items = [
-    {
-      title: '[DEMO] Mercado de productores locales',
-      description: 'Evento de demostración para la agenda de la portada.',
-      event_date: day(3),
-      event_time: '10:00',
-      location: 'Paseo de la Ribera, Ayamonte',
-      section: 'sociedad',
-      is_demo: 1
-    },
-    {
-      title: '[DEMO] Concierto de música en el auditorio',
-      description: 'Entrada de agenda de demostración.',
-      event_date: day(7),
-      event_time: '20:30',
-      location: 'Auditorio de Ayamonte',
-      section: 'cultura',
-      is_demo: 1
-    },
-    {
-      title: '[DEMO] Visita guiada por el casco histórico',
-      description: 'Entrada de agenda de demostración.',
-      event_date: day(12),
-      event_time: '11:00',
-      location: 'Oficina de Turismo',
-      section: 'turismo',
-      is_demo: 1
-    }
-  ];
-  for (const it of items) addAgenda(it);
-}
-
-/* ------------------------------------------------------------------ */
-/* CLI: node server/database.js --init                                 */
-/* ------------------------------------------------------------------ */
-
 if (require.main === module) {
-  init();
-  const added = seedDemoNews();
-  console.log(`[db] Base de datos inicializada en ${dbPath()}`);
-  console.log(`[db] Noticias de demostración insertadas: ${added}`);
+  init()
+    .then(() => {
+      console.log('[db] Base de datos inicializada correctamente.');
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error('[db] Error inicializando base de datos:', err);
+      process.exit(1);
+    });
 }
 
 module.exports = {
@@ -917,18 +875,15 @@ module.exports = {
   getDb,
   close,
   dbPath,
-  // config
   getConfig,
   setConfig,
   getAllConfig,
-  // categorías / fuentes
   getCategories,
   getSources,
   addSource,
   updateSource,
   deleteSource,
   markSourceResult,
-  // noticias
   insertNews,
   listNews,
   getNewsBySlug,
@@ -938,31 +893,33 @@ module.exports = {
   getPopularNews,
   getLatestNews,
   getRelatedNews,
-  // historial / errores / agenda
+  getRecentTitles,
+  getNewsCounts,
+  getSectionCounts,
+  getSitemapRows,
+  countAllNews,
+  deleteDemoNews,
   startHistory,
   finishHistory,
   listHistory,
   logError,
   listErrors,
   getAgenda,
+  getAllAgenda,
   addAgenda,
   deleteAgenda,
-  // recetas
   getRecipes,
   addRecipe,
   updateRecipe,
   deleteRecipe,
-  // comentarios
   getComments,
   addComment,
   updateComment,
   deleteComment,
   getAllComments,
-  // sesiones
   createSession,
   getSession,
   deleteSession,
-  // seeds
   seedDemoNews,
   loadConfigFile
 };

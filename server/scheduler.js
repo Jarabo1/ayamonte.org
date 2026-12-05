@@ -13,8 +13,8 @@ let timer = null;
 let startupTimer = null;
 let enabled = true;
 
-function minutes() {
-  const raw = Number(db.getConfig('auto_collect_minutes', process.env.AUTO_COLLECT_MINUTES || 30));
+async function minutes() {
+  const raw = Number(await db.getConfig('auto_collect_minutes', process.env.AUTO_COLLECT_MINUTES || 30));
   return Number.isFinite(raw) ? raw : 30;
 }
 
@@ -32,16 +32,16 @@ async function run(trigger = 'auto') {
     );
     return res;
   } catch (err) {
-    db.logError('scheduler', 'Error en tarea programada', err.message);
+    await db.logError('scheduler', 'Error en tarea programada', err.message);
     console.error('[scheduler] Error:', err.message);
     return null;
   }
 }
 
 /** (Re)inicia el temporizador con la frecuencia actual de la configuración. */
-function restart() {
+async function restart() {
   stop();
-  const m = minutes();
+  const m = await minutes();
   if (!enabled || m <= 0) {
     console.log('[scheduler] Búsqueda automática desactivada.');
     return null;

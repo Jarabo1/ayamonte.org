@@ -12,9 +12,11 @@
     "init-db": "node server/database.js --init"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=20.0.0"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@vercel/functions": "^3.12.1",
     "node-fetch": "^2.7.0",
     "pdf-parse": "^2.4.5"
   }

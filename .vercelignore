@@ -1,0 +1,17 @@
+.env
+.env.turso
+data/
+*.log
+programa.pdf
+programa.txt
+auth
+auth-wal
+db
+db-wal
+test_*.js
+migrate_*.js
+setup_turso.js
+create_turso_db.js
+diagnostic_v2.js
+server/database_turbo.js
+server/server-legacy.js

@@ -39,7 +39,7 @@ async function collect({ trigger = 'manual', query = null } = {}) {
     return { skipped: true, message: 'Ya hay una recopilación en curso' };
   }
   running = true;
-  const historyId = db.startHistory({
+  const historyId = await db.startHistory({
     triggerType: trigger,
     query,
     provider: `${searchProvider.getProvider()} / ${aiProcessor.getProvider()}`
@@ -59,7 +59,7 @@ async function collect({ trigger = 'manual', query = null } = {}) {
     const nearbyPlaces = cfg.nearbyPlaces || [];
 
     /* 1. Fuentes RSS/Atom ------------------------------------------------ */
-    const sources = db.getSources().filter((s) => s.enabled);
+    const sources = (await db.getSources()).filter((s) => s.enabled);
     stats.sourcesTotal = sources.length;
 
     const feedResults = await loadFeeds(sources);
@@ -67,12 +67,12 @@ async function collect({ trigger = 'manual', query = null } = {}) {
     const candidates = [];
     for (const r of feedResults) {
       if (!r.ok) {
-        db.markSourceResult(r.source.id, 'error', r.error);
-        db.logError('rssManager', `Fuente "${r.source.name}" no responde`, r.error, 'warn');
+        await db.markSourceResult(r.source.id, 'error', r.error);
+        await db.logError('rssManager', `Fuente "${r.source.name}" no responde`, r.error, 'warn');
         stats.sourceErrors.push({ source: r.source.name, error: r.error });
         continue;
       }
-      db.markSourceResult(r.source.id, 'ok', null);
+      await db.markSourceResult(r.source.id, 'ok', null);
       for (const item of r.items) {
         candidates.push({
           ...item,
@@ -86,7 +86,7 @@ async function collect({ trigger = 'manual', query = null } = {}) {
     if (searchProvider.isConfigured()) {
       const queries = [];
       if (query) queries.push(query);
-      const cfgQueries = db.getConfig('search_queries', '') || '';
+      const cfgQueries = (await db.getConfig('search_queries', '')) || '';
       queries.push(...cfgQueries.split(',').map((q) => q.trim()).filter(Boolean));
       if (!queries.length) queries.push('Ayamonte');
 
@@ -94,7 +94,7 @@ async function collect({ trigger = 'manual', query = null } = {}) {
       for (const q of [...new Set(queries)].slice(0, 5)) {
         const res = await searchProvider.searchWeb(q, 8);
         if (!res.ok && res.error) {
-          db.logError('searchProvider', `Búsqueda "${q}" fallida`, res.error, 'warn');
+          await db.logError('searchProvider', `Búsqueda "${q}" fallida`, res.error, 'warn');
           stats.sourceErrors.push({ source: `Búsqueda: ${q}`, error: res.error });
           continue;
         }
@@ -125,16 +125,14 @@ async function collect({ trigger = 'manual', query = null } = {}) {
       const text = `${c.title} ${c.description} ${c.content}`;
       return aiProcessor.isRelevant(text, nearbyPlaces);
     });
+    // Priorizar siempre las noticias más recientes entre todas las fuentes
+    prefiltered.sort((a, b) => (Date.parse(b.pubDate || '') || 0) - (Date.parse(a.pubDate || '') || 0));
     stats.relevantCandidates = prefiltered.length;
     const toProcess = prefiltered.slice(0, MAX_PER_RUN);
 
-    const recentTitles = db
-      .getDb()
-      .prepare("SELECT title FROM news WHERE created_at >= datetime('now', '-30 days') LIMIT 500")
-      .all()
-      .map((r) => r.title);
+    const recentTitles = await db.getRecentTitles(30, 500);
 
-    const publicationMode = db.getConfig('publication_mode', 'manual');
+    const publicationMode = await db.getConfig('publication_mode', 'manual');
     const autoPublish = publicationMode === 'auto';
 
     for (const item of toProcess) {
@@ -169,7 +167,7 @@ async function collect({ trigger = 'manual', query = null } = {}) {
         // La imagen solo se asocia si viene en metadatos del feed (no se descarga).
         const image = item.image && isSafeUrl(item.image) ? upgradeHttps(item.image) : null;
 
-        const result = db.insertNews({
+        const result = await db.insertNews({
           title,
           alt_title: ai.altTitle && ai.altTitle !== title ? ai.altTitle : null,
           summary: ai.summary || truncate(stripLite(item.content || item.description), 260),
@@ -199,21 +197,21 @@ async function collect({ trigger = 'manual', query = null } = {}) {
         }
       } catch (err) {
         stats.rejected++;
-        db.logError('newsCollector', 'Error procesando un ítem', `${item.title || ''} — ${err.message}`, 'warn');
+        await db.logError('newsCollector', 'Error procesando un ítem', `${item.title || ''} — ${err.message}`, 'warn');
       }
     }
 
-    db.finishHistory(historyId, {
+    await db.finishHistory(historyId, {
       ...stats,
       status: 'ok',
       message: `Fuentes: ${stats.sourcesTotal} · Encontrados: ${stats.itemsFound} · Nuevas: ${stats.newAdded} · Duplicadas: ${stats.duplicates} · Descartadas: ${stats.rejected}`
     });
-    db.setConfig('last_collect_at', new Date().toISOString());
+    await db.setConfig('last_collect_at', new Date().toISOString());
 
     return { ...stats, historyId, status: 'ok' };
   } catch (err) {
-    db.logError('newsCollector', 'Fallo general en la recopilación', err.message);
-    db.finishHistory(historyId, { ...stats, status: 'error', message: err.message });
+    await db.logError('newsCollector', 'Fallo general en la recopilación', err.message);
+    await db.finishHistory(historyId, { ...stats, status: 'error', message: err.message });
     return { ...stats, status: 'error', error: err.message, historyId };
   } finally {
     running = false;
@@ -232,7 +230,7 @@ function stripLite(text) {
 /* ------------------------------------------------------------------ */
 if (require.main === module) {
   (async () => {
-    db.init();
+    await db.init();
     console.log('[collector] Iniciando recopilación manual (CLI)...');
     const res = await collect({ trigger: 'manual' });
     console.log('[collector] Resultado:', JSON.stringify(res, null, 2));

@@ -24,7 +24,7 @@ function adminHash() {
   return adminHash._cache;
 }
 
-function login(username, password, ip = '') {
+async function login(username, password, ip = '') {
   const key = `login:${ip || 'local'}`;
   if (!loginLimiter(key)) {
     return { ok: false, error: 'Demasiados intentos. Espera unos minutos.' };
@@ -36,20 +36,20 @@ function login(username, password, ip = '') {
   const validUser = u === adminUser();
   const validPass = verifyPassword(p, adminHash());
   if (!validUser || !validPass) {
-    db.logError('auth', 'Intento de acceso fallido', `Usuario: ${u.slice(0, 40)} · IP: ${ip}`, 'warn');
+    await db.logError('auth', 'Intento de acceso fallido', `Usuario: ${u.slice(0, 40)} · IP: ${ip}`, 'warn');
     return { ok: false, error: 'Usuario o clave incorrectos.' };
   }
 
   const token = randomToken(32);
-  db.createSession(token, u, 12);
+  await db.createSession(token, u, 12);
   return { ok: true, token };
 }
 
-function logout(token) {
-  if (token) db.deleteSession(token);
+async function logout(token) {
+  if (token) await db.deleteSession(token);
 }
 
-function getSession(req) {
+async function getSession(req) {
   const token = readCookie(req, COOKIE_NAME);
   if (!token) return null;
   return db.getSession(token);
@@ -67,7 +67,7 @@ function readCookie(req, name) {
 
 function buildSessionCookie(token) {
   // Secure solo si el proceso está en producción con HTTPS delante
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  const secure = process.env.NODE_ENV === 'production' || process.env.VERCEL ? '; Secure' : '';
   return `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${12 * 3600}${secure}`;
 }
 
@@ -76,8 +76,8 @@ function clearCookie() {
 }
 
 /** Middleware: comprueba sesión para rutas /api/admin/* */
-function requireAuth(req, res) {
-  const session = getSession(req);
+async function requireAuth(req, res) {
+  const session = await getSession(req);
   if (!session) {
     res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: 'No autenticado' }));

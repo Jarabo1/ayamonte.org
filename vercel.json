@@ -1,0 +1,35 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60,
+      "includeFiles": "{config,server}/**"
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.js" },
+    { "source": "/sitemap.xml", "destination": "/api/index.js?__route=/sitemap.xml" },
+    { "source": "/robots.txt", "destination": "/api/index.js?__route=/robots.txt" },
+    { "source": "/noticias", "destination": "/noticias.html" },
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/aviso-legal", "destination": "/aviso-legal.html" },
+    { "source": "/privacidad", "destination": "/privacidad.html" },
+    { "source": "/recorrido-3d", "destination": "/recorrido-3d.html" },
+    { "source": "/recorrido", "destination": "/recorrido-3d.html" },
+    { "source": "/resumen", "destination": "/resumen.html" },
+    { "source": "/en-2-minutos", "destination": "/resumen.html" },
+    { "source": "/tiempo", "destination": "/tiempo.html" },
+    { "source": "/tiempo-y-mareas", "destination": "/tiempo.html" },
+    { "source": "/recetas", "destination": "/recetas.html" },
+    { "source": "/seccion/:slug", "destination": "/seccion.html" },
+    { "source": "/noticia/:slug", "destination": "/noticia.html" }
+  ],
+  "schedules": {
+    "daily-collect": {
+      "schedule": "0 7 * * *",
+      "path": "/api/cron/collect",
+      "requestMethod": "GET"
+    }
+  }
+}
