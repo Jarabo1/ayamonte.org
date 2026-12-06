@@ -691,8 +691,8 @@ async function getAgenda(limit = 10) {
   );
 }
 
-async function getAllAgenda(limit = 50) {
-  return queryAll('SELECT * FROM agenda ORDER BY event_date LIMIT ?', [limit]);
+async function getAllAgenda(limit = 200) {
+  return queryAll('SELECT * FROM agenda ORDER BY event_date DESC, event_time ASC LIMIT ?', [limit]);
 }
 
 async function addAgenda(item) {

@@ -186,6 +186,47 @@
           <div><h1>Agenda de acontecimientos</h1><div class="sub">Eventos que se muestran en la portada.</div></div>
         </div>
         <div class="panel">
+          <div class="panel-head"><h2>Importar agenda desde PDF (Boletín Turístico)</h2></div>
+          <div class="panel-body">
+            <div class="form-row">
+              <div class="field"><label>Archivo PDF del boletín</label><input type="file" id="ag-pdf-file" accept=".pdf,application/pdf"></div>
+              <div class="field" style="max-width:160px"><label>Mes (opcional)</label>
+                <select id="ag-pdf-month">
+                  <option value="">Detectar automático</option>
+                  <option value="1">Enero</option><option value="2">Febrero</option><option value="3">Marzo</option>
+                  <option value="4">Abril</option><option value="5">Mayo</option><option value="6">Junio</option>
+                  <option value="7">Julio</option><option value="8">Agosto</option><option value="9">Septiembre</option>
+                  <option value="10">Octubre</option><option value="11">Noviembre</option><option value="12">Diciembre</option>
+                </select>
+              </div>
+              <div class="field" style="max-width:120px"><label>Año (opcional)</label><input type="number" id="ag-pdf-year" placeholder="Auto" min="2025" max="2035"></div>
+              <div class="field" style="justify-content:flex-end"><button class="btn-a accent" type="button" id="btn-parse-pdf">Leer PDF</button></div>
+            </div>
+            <details style="margin-top:.75rem">
+              <summary style="cursor:pointer;color:#444;font-size:.9rem">O pegar texto del boletín manualmente</summary>
+              <div style="margin-top:.6rem">
+                <textarea id="ag-pdf-text" rows="5" style="width:100%" placeholder="Pega aquí las líneas de actividades del boletín..."></textarea>
+                <button class="btn-a small" type="button" id="btn-parse-text" style="margin-top:.5rem">Extraer eventos del texto</button>
+              </div>
+            </details>
+            <div id="ag-pdf-preview" style="display:none;margin-top:1rem">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:.6rem">
+                <strong id="ag-pdf-count">0 eventos detectados</strong>
+                <div style="display:flex;gap:.5rem">
+                  <button class="btn-a small" type="button" id="ag-pdf-toggle">Marcar / desmarcar todos</button>
+                  <button class="btn-a accent small" type="button" id="btn-import-pdf">Importar seleccionados</button>
+                </div>
+              </div>
+              <div class="table-wrap" style="max-height:360px;overflow:auto">
+                <table class="data">
+                  <thead><tr><th></th><th>Fecha</th><th>Hora</th><th>Evento</th><th>Lugar</th></tr></thead>
+                  <tbody id="ag-pdf-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
           <div class="panel-head"><h2>Nuevo evento</h2></div>
           <div class="panel-body">
             <form id="agenda-form" class="form-row">

@@ -19,6 +19,7 @@ const collector = require('./newsCollector');
 const scheduler = require('./scheduler');
 const searchProvider = require('./searchProvider');
 const aiProcessor = require('./aiProcessor');
+const { parseAgendaText } = require('./agendaParser');
 const { escapeHtml, rateLimiter, isSafeUrl } = require('./utils');
 
 let vercelWaitUntil = null;
@@ -606,13 +607,59 @@ async function handleAdminApi(req, res, parsed) {
 
   // ---- agenda ----
   if (sub === 'agenda' && method === 'GET') {
-    return sendJson(res, 200, await db.getAllAgenda(50));
+    return sendJson(res, 200, await db.getAllAgenda(250));
   }
   if (sub === 'agenda' && method === 'POST') {
     const body = await readBody(req);
     if (!body.title || !body.event_date) return sendJson(res, 400, { error: 'Título y fecha obligatorios' });
     await db.addAgenda({ ...body, is_demo: 0 });
     return sendJson(res, 200, { ok: true });
+  }
+  if (sub === 'agenda/parse-text' && method === 'POST') {
+    const body = await readBody(req, 1024 * 1024);
+    if (!body.text || !String(body.text).trim()) {
+      return sendJson(res, 400, { error: 'Texto del boletín obligatorio' });
+    }
+    const events = parseAgendaText(String(body.text), {
+      defaultYear: body.defaultYear ? Number(body.defaultYear) : undefined,
+      defaultMonth: body.defaultMonth ? Number(body.defaultMonth) : undefined
+    });
+    return sendJson(res, 200, { ok: true, events });
+  }
+  if (sub === 'agenda/bulk' && method === 'POST') {
+    const body = await readBody(req, 1024 * 1024);
+    const list = Array.isArray(body.events) ? body.events : [];
+    if (!list.length) return sendJson(res, 400, { error: 'No hay eventos seleccionados' });
+
+    const existing = await db.getAllAgenda(500);
+    const seen = new Set(existing.map((e) => `${e.event_date}|${String(e.title || '').toLowerCase().trim()}`));
+    let added = 0;
+    let skipped = 0;
+    for (const ev of list.slice(0, 250)) {
+      const title = String(ev.title || '').trim().slice(0, 180);
+      const eventDate = String(ev.event_date || '').trim().slice(0, 10);
+      if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
+        skipped++;
+        continue;
+      }
+      const key = `${eventDate}|${title.toLowerCase()}`;
+      if (seen.has(key)) {
+        skipped++;
+        continue;
+      }
+      await db.addAgenda({
+        title,
+        description: ev.description ? String(ev.description).trim().slice(0, 400) : null,
+        event_date: eventDate,
+        event_time: ev.event_time ? String(ev.event_time).trim().slice(0, 10) : null,
+        location: ev.location ? String(ev.location).trim().slice(0, 160) : null,
+        section: ev.section ? String(ev.section).trim().slice(0, 40) : 'cultura',
+        is_demo: 0
+      });
+      seen.add(key);
+      added++;
+    }
+    return sendJson(res, 200, { ok: true, added, skipped });
   }
   const agMatch = sub.match(/^agenda\/(\d+)$/);
   if (agMatch && method === 'DELETE') {

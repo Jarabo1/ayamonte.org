@@ -513,6 +513,156 @@ $('#agenda-form').addEventListener('submit', async (e) => {
   }
 });
 
+/* ------------------------------ importador PDF agenda ------------------------------ */
+
+let parsedPdfEvents = [];
+
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    s.onload = () => {
+      if (!window.pdfjsLib) return reject(new Error('No se pudo cargar el lector PDF'));
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      resolve(window.pdfjsLib);
+    };
+    s.onerror = () => reject(new Error('Error cargando librería PDF.js'));
+    document.head.appendChild(s);
+  });
+}
+
+async function extractTextFromPdfFile(file) {
+  const pdfjs = await loadPdfJs();
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjs.getDocument({ data: buf }).promise;
+  const pages = [];
+
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    const rows = [];
+    for (const item of tc.items) {
+      const str = (item.str || '').trim();
+      if (!str) continue;
+      const y = Math.round(item.transform[5] / 4) * 4;
+      const x = item.transform[4];
+      let row = rows.find((r) => Math.abs(r.y - y) <= 4);
+      if (!row) {
+        row = { y, parts: [] };
+        rows.push(row);
+      }
+      row.parts.push({ x, str });
+    }
+    rows.sort((a, b) => b.y - a.y);
+    const lines = rows.map((r) =>
+      r.parts.sort((a, b) => a.x - b.x).map((p) => p.str).join(' ')
+    );
+    pages.push(lines.join('\n'));
+  }
+  return pages.join('\n\n');
+}
+
+function renderPdfPreview(events) {
+  parsedPdfEvents = events || [];
+  const box = $('#ag-pdf-preview');
+  const tbody = $('#ag-pdf-tbody');
+  $('#ag-pdf-count').textContent = `${parsedPdfEvents.length} eventos detectados`;
+  box.style.display = 'block';
+
+  if (!parsedPdfEvents.length) {
+    tbody.innerHTML = '<tr><td colspan="5">No se detectaron eventos con fecha en el texto. Prueba pegando el bloque de actividades o revisa el mes/año.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = parsedPdfEvents
+    .map(
+      (ev, idx) => `<tr>
+      <td><input type="checkbox" class="ag-pdf-chk" data-idx="${idx}" checked></td>
+      <td><input type="date" class="ag-pdf-date" data-idx="${idx}" value="${esc(ev.event_date || '')}"></td>
+      <td><input type="time" class="ag-pdf-time" data-idx="${idx}" value="${esc(ev.event_time || '')}"></td>
+      <td><input type="text" class="ag-pdf-title" data-idx="${idx}" value="${esc(ev.title || '')}" style="min-width:220px;width:100%"></td>
+      <td><input type="text" class="ag-pdf-loc" data-idx="${idx}" value="${esc(ev.location || '')}" style="min-width:160px;width:100%"></td>
+    </tr>`
+    )
+    .join('');
+}
+
+async function parseAgendaFromRawText(rawText) {
+  const res = await api('/api/admin/agenda/parse-text', 'POST', {
+    text: rawText,
+    defaultMonth: $('#ag-pdf-month').value || null,
+    defaultYear: $('#ag-pdf-year').value || null
+  });
+  renderPdfPreview(res.events || []);
+}
+
+$('#btn-parse-pdf')?.addEventListener('click', async () => {
+  const file = $('#ag-pdf-file')?.files?.[0];
+  if (!file) return notify('Selecciona un archivo PDF primero', true);
+  const btn = $('#btn-parse-pdf');
+  btn.disabled = true;
+  btn.textContent = 'Leyendo PDF…';
+  try {
+    const text = await extractTextFromPdfFile(file);
+    $('#ag-pdf-text').value = text;
+    await parseAgendaFromRawText(text);
+  } catch (err) {
+    notify(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Leer PDF';
+  }
+});
+
+$('#btn-parse-text')?.addEventListener('click', async () => {
+  const text = $('#ag-pdf-text')?.value.trim();
+  if (!text) return notify('Pega primero el texto del boletín', true);
+  try {
+    await parseAgendaFromRawText(text);
+  } catch (err) {
+    notify(err.message, true);
+  }
+});
+
+$('#ag-pdf-toggle')?.addEventListener('click', () => {
+  const chks = [...document.querySelectorAll('.ag-pdf-chk')];
+  const anyUnchecked = chks.some((c) => !c.checked);
+  chks.forEach((c) => { c.checked = anyUnchecked; });
+});
+
+$('#btn-import-pdf')?.addEventListener('click', async () => {
+  const selected = [];
+  document.querySelectorAll('.ag-pdf-chk:checked').forEach((chk) => {
+    const idx = Number(chk.dataset.idx);
+    const base = parsedPdfEvents[idx] || {};
+    selected.push({
+      ...base,
+      event_date: document.querySelector(`.ag-pdf-date[data-idx="${idx}"]`)?.value || base.event_date,
+      event_time: document.querySelector(`.ag-pdf-time[data-idx="${idx}"]`)?.value || null,
+      title: document.querySelector(`.ag-pdf-title[data-idx="${idx}"]`)?.value.trim() || base.title,
+      location: document.querySelector(`.ag-pdf-loc[data-idx="${idx}"]`)?.value.trim() || null
+    });
+  });
+
+  if (!selected.length) return notify('Marca al menos un evento para importar', true);
+  const btn = $('#btn-import-pdf');
+  btn.disabled = true;
+  btn.textContent = 'Importando…';
+  try {
+    const res = await api('/api/admin/agenda/bulk', 'POST', { events: selected });
+    notify(`Importados ${res.added} eventos (${res.skipped} omitidos/duplicados)`);
+    $('#ag-pdf-preview').style.display = 'none';
+    await loadAgenda();
+  } catch (err) {
+    notify(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Importar seleccionados';
+  }
+});
+
 /* ------------------------------ configuración ------------------------------ */
 
 async function loadConfig() {
