@@ -766,6 +766,69 @@ function serveRobots(req, res) {
   res.end(`User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n\nSitemap: ${origin}/sitemap.xml\n`);
 }
 
+let noticiaTemplateCache = null;
+function getNoticiaTemplate() {
+  if (!noticiaTemplateCache) {
+    noticiaTemplateCache = fs.readFileSync(path.join(PUBLIC_DIR, 'noticia.html'), 'utf8');
+  }
+  return noticiaTemplateCache;
+}
+
+async function serveNoticiaSsr(req, res, slug) {
+  const template = getNoticiaTemplate();
+  const news = await db.getNewsBySlug(slug, { incrementViews: false });
+  if (!news) {
+    return sendHtml(res, 404, template.replace('<title>Noticia — Ayamonte.org</title>', '<title>Noticia no encontrada — Ayamonte.org</title>'));
+  }
+
+  const origin = siteOrigin(req);
+  const articleUrl = `${origin}/noticia/${encodeURIComponent(news.slug)}`;
+  const title = news.title || 'Noticia';
+  const desc = (news.summary || news.body_excerpt || title).replace(/\s+/g, ' ').trim().slice(0, 160);
+  const img = news.image_url && /^https?:\/\//i.test(news.image_url) ? news.image_url : '';
+  const sectionLabel = news.primary_section === 'ayamonte' ? 'Noticias de Ayamonte' : 'Noticias comarcales';
+
+  const ldJson = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'NewsArticle',
+    headline: title,
+    description: desc,
+    datePublished: news.published_at || news.fetched_at,
+    dateModified: news.updated_at || news.published_at || news.fetched_at,
+    mainEntityOfPage: articleUrl,
+    ...(img ? { image: [img] } : {}),
+    author: { '@type': 'Organization', name: news.source_name || 'Ayamonte.org' },
+    publisher: { '@type': 'Organization', name: 'Ayamonte.org', url: origin }
+  }).replace(/</g, '\\u003c');
+
+  const ssrBody = `
+    <article class="article-view">
+      <div class="article-head">
+        <span class="kicker">${escapeHtml(sectionLabel)}</span>
+        <h1 class="article-headline">${escapeHtml(title)}</h1>
+        ${news.summary ? `<p class="article-lead">${escapeHtml(news.summary)}</p>` : ''}
+      </div>
+      ${img ? `<figure class="article-hero media is-visible"><img src="${escapeHtml(img)}" alt="${escapeHtml(title)}"></figure>` : ''}
+      <div class="article-body">
+        <div class="article-paragraphs"><p>${escapeHtml(news.body_excerpt || news.summary || '')}</p></div>
+        ${news.url ? `<p><a href="${escapeHtml(news.url)}" rel="noopener nofollow">Leer en ${escapeHtml(news.source_name || 'la fuente original')}</a></p>` : ''}
+      </div>
+    </article>`;
+
+  let html = template
+    .replace('<title>Noticia — Ayamonte.org</title>', `<title>${escapeHtml(title)} — Ayamonte.org</title>`)
+    .replace('<meta name="description" content="Noticia de Ayamonte.org.">', `<meta name="description" content="${escapeHtml(desc)}">`)
+    .replace('<link rel="canonical" href="https://www.ayamonte.org/">', `<link rel="canonical" href="${escapeHtml(articleUrl)}">`)
+    .replace('<meta property="og:url" content="https://www.ayamonte.org/">', `<meta property="og:url" content="${escapeHtml(articleUrl)}">`)
+    .replace('<meta property="og:title" id="og-title" content="Noticia">', `<meta property="og:title" id="og-title" content="${escapeHtml(title)}">`)
+    .replace('<meta property="og:description" id="og-desc" content="">', `<meta property="og:description" id="og-desc" content="${escapeHtml(desc)}">`)
+    .replace('<meta property="og:image" id="og-image" content="">', `<meta property="og:image" id="og-image" content="${escapeHtml(img)}">`)
+    .replace('</head>', `  <script type="application/ld+json">${ldJson}</script>\n</head>`)
+    .replace('<div class="loading">Cargando noticia…</div>', ssrBody);
+
+  return sendHtml(res, 200, html);
+}
+
 /* ------------------------------------------------------------------ */
 /* Handler unificado (Node local + Vercel Serverless)                   */
 /* ------------------------------------------------------------------ */
@@ -792,6 +855,10 @@ async function handleRequest(req, res, { serveStaticFiles = true } = {}) {
     }
     if (pathname === '/sitemap.xml') return await serveSitemap(req, res);
     if (pathname === '/robots.txt') return serveRobots(req, res);
+    const noticiaMatch = pathname.match(/^\/noticia\/([^/]+)$/);
+    if (noticiaMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      return await serveNoticiaSsr(req, res, decodeURIComponent(noticiaMatch[1]));
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { error: 'Método no permitido' });
     }
